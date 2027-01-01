@@ -117,6 +117,11 @@ PHOENIX_SOURCES = (
     ('TVBS亚洲', '台湾', ('http://38.64.72.148:80/hls/modn/list/4005/playlist.m3u8',)),
     ('东森超视', '台湾', ('http://38.64.72.148:80/hls/modn/list/2013/playlist.m3u8',)),
     ('环球电视', '综合', ('http://utv1.hqtvzb.com:9999/hls/world.m3u8',)),
+    # 20270101 补并入：澳门 TDM 官方 4 路（1080p H.264，官方 CDN；其余私人中转不接）
+    ('澳视葡文', '澳门', ('https://globallive.tdm.com.mo/ch2/ch2.live/playlist.m3u8',)),
+    ('澳门体育', '澳门', ('https://globallive.tdm.com.mo/ch4/sport_ch4.live/playlist.m3u8',)),
+    ('澳门Macau', '澳门', ('https://globallive.tdm.com.mo/ch3/ch3.live/playlist.m3u8',)),
+    ('CCTV1港澳版', '澳门', ('https://globallive.tdm.com.mo/cgtn/cgtn71/playlist.m3u8',)),
 )
 # 实测验证可用线路（20261221）：key=(地区, _dedupe_key)，只补候选，不改频道结构。
 # 增量=原网关不可播、该线路路由器侧实测可播；加速=原可播但该线路明显更快。
@@ -972,6 +977,11 @@ def _region_of(name, raw_group):
     mapped = REGION_GROUP_MAP.get(gl)
     if mapped:
         return mapped
+    # 显式指定地区（如 PHOENIX_SOURCES 条目）优先于频道名规则：
+    # 避免「CCTV1港澳版」被 cctv 英文规则误判为大陆而丢弃。
+    rg = re.sub(r'[\s　]+', '', raw_group or '')
+    if rg in REGION_ORDER:
+        return rg
     for region, zh_words, en_words in REGION_NAME_RULES:
         if any(w in low for w in zh_words):
             return region

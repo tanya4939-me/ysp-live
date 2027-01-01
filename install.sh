@@ -8,7 +8,7 @@ DATA_DIR="$PROJECT_DIR/data"
 PORT="8767"
 # Docker Hub 官方镜像：优先直接拉取，拉取失败时才回退本地构建
 IMAGE_REPO="tmxkweb/ysp-live"
-IMAGE_TAG="20261228d-TMXK"
+IMAGE_TAG="20270101a-TMXK"
 # 项目压缩包下载源：优先 GitHub 直连，失败/过慢时自动切换国内可访问的加速镜像
 REPO_ZIP="https://codeload.github.com/tmxk2020/ysp-live/zip/refs/heads/main"
 REPO_MIRRORS="
@@ -268,7 +268,7 @@ do_purge() {
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     docker image rm "tmxkweb/ysp-live:$IMAGE_TAG" >/dev/null 2>&1 || true
     docker image rm "tmxkweb/ysp-live:latest" >/dev/null 2>&1 || true
-    docker image rm "ysp-live:20261228d-TMXK" >/dev/null 2>&1 || true
+    docker image rm "ysp-live:20270101a-TMXK" >/dev/null 2>&1 || true
 docker image rm "ysp-live:20261228a-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261224f-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261224e-TMXK" >/dev/null 2>&1 || true

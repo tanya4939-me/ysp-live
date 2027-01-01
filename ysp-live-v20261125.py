@@ -55,7 +55,11 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261228d'
+try :
+    from providers import gitv as _gitv 
+except Exception :
+    _gitv =None 
+__version__ = '20270101a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2987,7 +2991,7 @@ LINE_SWITCH_MARGIN =0.08      # 可用线路之间切换所需的最低评分优
 LINE_MIN_DWELL_SEC =8.0       # 可用线路之间切换的最小驻留时间
 LINE_LOAD_TARGET_MS =2500.0   # 加载耗时评分归一化上限（>=该值记 0 分）
 # 清晰度/线路质量静态权重（0~1）：JCE/网页版/时移直播为 1080p，歌华/BK 画质通常略低
-LINE_QUALITY ={'device':1.10 ,'engine':1.05 ,'jce':1.0 ,'web':1.0 ,'tslive':0.95 ,'gehua':0.88 ,'bk':0.82 }
+LINE_QUALITY ={'device':1.10 ,'engine':1.05 ,'jce':1.0 ,'web':1.0 ,'gitv':1.0 ,'tslive':0.95 ,'gehua':0.88 ,'bk':0.82 }
 # 时移直播画面滞后约 70 秒，清晰度相同但直播时效差，评分中扣减
 LINE_DELAY_PENALTY ={'tslive':0.16 }
 LINE_SCORE_WEIGHTS =(0.45 ,0.35 ,0.20 )  # 加载耗时、清晰度、稳定性
@@ -3024,6 +3028,8 @@ def _line_cooldown_until (ch ,name ,now ):
         return float (getattr (ch ,'gehua_retry_at',0.0 )or 0.0 )
     if name =='web':
         return float (getattr (ch ,'web_retry_at',0.0 )or 0.0 )
+    if name =='gitv':
+        return float (getattr (ch ,'gitv_retry_at',0.0 )or 0.0 )
     if name =='bk':
         return float (getattr (ch ,'bk_retry_at',0.0 )or 0.0 )
     if name =='tslive':
@@ -3079,11 +3085,14 @@ def _line_candidates (ch ):
     """该频道所有候选线路，按原始优先级顺序（默认主线路在前，其余按现有回退顺序）。"""
     has_web =_has_web (ch )
     has_gehua =_has_gehua (ch )
+    has_gitv =_has_gitv (ch )
     has_ts =_tslive_has_channel (ch )
     if ch .slug in FORCE_BK :
         order =['bk']
         if has_web :
             order .append ('web')
+        if has_gitv :
+            order .append ('gitv')
         if has_gehua :
             order .append ('gehua')
         order .append ('jce')
@@ -3092,6 +3101,8 @@ def _line_candidates (ch ):
         return order 
     if _gehua_primary (ch ):
         order =['gehua']
+        if has_gitv :
+            order .append ('gitv')
         if has_web :
             order .append ('web')
         order .extend (['jce','bk'])
@@ -3100,6 +3111,8 @@ def _line_candidates (ch ):
         return order 
     if _web_primary (ch ):
         order =['web']
+        if has_gitv :
+            order .append ('gitv')
         if has_gehua :
             order .append ('gehua')
         order .extend (['jce','bk'])
@@ -3107,6 +3120,8 @@ def _line_candidates (ch ):
             order .append ('tslive')
         return order 
     order =['jce']
+    if has_gitv :
+        order .append ('gitv')
     if has_web :
         order .append ('web')
     if has_gehua :
@@ -3136,15 +3151,20 @@ def _line_select_apply (ch ,is_foreground =False ):
     if not usable :
         return False 
     all_usable =len (usable )==len (order )
+    prefer_primary =False 
     if all_usable :
         desired =order [0 ]
     else :
         desired =max (usable ,key =lambda n :(_line_score (ch ,n ,now ),-order .index (n )))
+        # GITV 仅作备用：主线路当前可用时不让评分把 GITV 抢到主线路前面（主线路不可用时才按评分择优）
+        if desired =='gitv' and order [0 ]in usable :
+            desired =order [0 ]
+            prefer_primary =True 
     cur =ch .mode 
     if desired ==cur :
         return False 
     cur_state =states .get (cur ,'unknown')
-    if cur_state =='usable' and not all_usable :
+    if cur_state =='usable' and not all_usable and not prefer_primary :
         # 当前线路仍可用：满足最小驻留且评分明显更优时才切，避免评分抖动导致频繁换线
         if now -float (getattr (ch ,'line_mode_since',0.0 )or 0.0 )<LINE_MIN_DWELL_SEC :
             return False 
@@ -4889,6 +4909,8 @@ class Channel :
         self .web_retry_at =0.0  # 网页版主线路失败后，到点再试网页版
         self .web_fail_streak =0  # 网页版连续失败次数（主线路防抖用）
         self .web_playlist =''
+        self .gitv_retry_at =0.0  # GITV 备用线路失败后的短冷却到期时间
+        self .gitv_playlist =''
         self .last_pdt =''
         self .jce_m3u8_url =''
         self .jce_url_soft_expire =0.0 
@@ -5274,6 +5296,33 @@ def web_refresh (ch ):
     _line_mark ('web',True )
     _line_stat_ok (ch ,'web',(time .time ()-_t0 )*1000.0 )
     return True
+GITV_ENABLED =os .environ .get ('YSP_GITV','1').strip ().lower ()not in ('0','false','no','off')
+GITV_RETRY_SEC =20.0
+def _has_gitv (ch ):
+    return bool (GITV_ENABLED and _gitv and _gitv .has_channel (ch .slug ))
+def gitv_refresh (ch ):
+    # GITV 备用线路（无 DRM 1080p 直链）：由 provider 拉取上游 m3u8 并把分片改写为网关中转地址。
+    _t0 =time .time ()
+    if not _has_gitv (ch ):
+        raise RuntimeError ('该频道无 GITV 备用线路')
+    host =ch .req_host or f'localhost:{server_port }'
+    proto =ch .req_proto or 'http'
+    try :
+        pl =_gitv .playlist_for (ch .slug ,proto ,host )
+        if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
+            raise RuntimeError ('GITV 播放列表无效')
+    except Exception as exc :
+        ch .gitv_retry_at =time .time ()+GITV_RETRY_SEC 
+        _line_mark ('gitv',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        _line_stat_fail (ch ,'gitv',exc )
+        raise 
+    with ch .lock :
+        ch .gitv_playlist =pl
+        ch .last_error =''
+    ch .gitv_retry_at =0.0
+    _line_mark ('gitv',True )
+    _line_stat_ok (ch ,'gitv',(time .time ()-_t0 )*1000.0 )
+    return True
 GEHUA_RETRY_BASE_SEC =30.0
 GEHUA_RETRY_MAX_SEC =600.0
 def _gehua_backoff_delay (streak :int )->float :
@@ -5339,6 +5388,20 @@ def _gehua_primary_refresh (ch ,is_foreground ):
                         ch .last_error =''
                         ch .last_ok =time .time ()
                         log (f'[{ch .slug}] 歌华主线路失败，已临时回退央视频网页版线路',min_interval=10.0 )
+                        return True
+                except JceClientDisconnected :
+                    return False
+                except Exception :
+                    pass
+            if _has_gitv (ch ):
+                try :
+                    ch .mode ='gitv'
+                    if gitv_refresh (ch ):
+                        ch .entered_backup_at =time .time ()
+                        ch .backup_fail_count =0
+                        ch .last_error =''
+                        ch .last_ok =time .time ()
+                        log (f'[{ch .slug}] 歌华主线路失败，已临时回退 GITV 备用线路',min_interval=10.0 )
                         return True
                 except JceClientDisconnected :
                     return False
@@ -5447,6 +5510,21 @@ def _web_primary_refresh (ch ,is_foreground ):
                 return True
             ch .web_retry_at =time .time ()+(20.0 if not has_pl else 30.0 )
             log (f'[{ch .slug}] 网页版主线路连续 {streak} 次失败，尝试临时回退: {type(web_error).__name__}: {str(web_error)[:80]}',min_interval=10.0 )
+            if _has_gitv (ch ):
+                try :
+                    ch .mode ='gitv'
+                    ok =gitv_refresh (ch )
+                    if ok :
+                        ch .entered_backup_at =time .time ()
+                        ch .backup_fail_count =0
+                        ch .last_error =''
+                        ch .last_ok =time .time ()
+                        log (f'[{ch .slug}] 网页版主线路失败，已临时回退 GITV 备用线路',min_interval=10.0 )
+                        return True
+                except JceClientDisconnected :
+                    return False
+                except Exception as gitv_error :
+                    log (f'[{ch .slug}] GITV 备用线路不可用，继续回退: {type(gitv_error).__name__}: {str(gitv_error)[:60]}',min_interval=10.0 )
             if _has_gehua (ch ):
                 try :
                     ch .mode ='gehua'
@@ -5501,7 +5579,7 @@ def _web_primary_refresh (ch ,is_foreground ):
             ch .mode ='web'
             return False
         return False
-    if (ch .mode in ('jce','gehua','bk','tslive')and time .time ()>=getattr (ch ,'web_retry_at',0.0 )
+    if (ch .mode in ('jce','gehua','bk','tslive','gitv')and time .time ()>=getattr (ch ,'web_retry_at',0.0 )
             and _line_primary_recovery_allowed (ch ,'web')):
         try :
             ok =web_refresh (ch )
@@ -5598,7 +5676,19 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
             return False
         except Exception as web_error :
             ch .web_retry_at =time .time ()+20.0
-            log (f'[{ch.slug}] 央视频网页版线路不可用，继续歌华/BK: {type(web_error).__name__}: {str(web_error)[:80]}', min_interval=10.0)
+            log (f'[{ch.slug}] 央视频网页版线路不可用，继续 GITV/歌华/BK: {type(web_error).__name__}: {str(web_error)[:80]}', min_interval=10.0)
+    if _has_gitv (ch ):
+        ch .mode = 'gitv'
+        log (f'[{ch.slug}] JCE 异常/限流，切换 GITV 备用线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
+        try :
+            ok =gitv_refresh (ch )
+            if ok :
+                ch .backup_fail_count =0
+                return True
+        except JceClientDisconnected :
+            return False
+        except Exception as gitv_error :
+            log (f'[{ch.slug}] GITV 备用线路不可用，继续回退: {type(gitv_error).__name__}: {str(gitv_error)[:60]}', min_interval=10.0)
     if _has_gehua (ch ):
         ch .mode = 'gehua'
         log (f'[{ch.slug}] JCE 异常/限流，切换歌华备用线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
@@ -5638,6 +5728,90 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     if _tslive_fallback (ch ):
         return True
     return False 
+def _fallback_from_gitv (ch ,gitv_error ,is_foreground ):
+    """GITV 备用线路失败后的回退：主线路（网页版/歌华/JCE）→ 歌华 → JCE → BK → 时移直播。"""
+    if _web_primary (ch ) and _has_web (ch ):
+        try :
+            ch .mode ='web'
+            if web_refresh (ch ):
+                ch .web_fail_streak =0
+                ch .entered_backup_at =0.0
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch.slug}] GITV 不可用，已切回央视频网页版主线路',min_interval=15.0 )
+                return True
+        except JceClientDisconnected :
+            ch .mode ='gitv'
+            return False
+        except Exception :
+            ch .mode ='gitv'
+    if _gehua_primary (ch ) and _has_gehua (ch ):
+        try :
+            ch .mode ='gehua'
+            ok =gehua_refresh (ch )
+            _backup_record (ok )
+            if ok :
+                ch .entered_backup_at =0.0
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch.slug}] GITV 不可用，已切回歌华主线路',min_interval=15.0 )
+                return True
+        except JceClientDisconnected :
+            ch .mode ='gitv'
+            return False
+        except Exception :
+            pass
+        ch .mode ='gitv'
+    if _has_gehua (ch ):
+        try :
+            ch .mode ='gehua'
+            ok =gehua_refresh (ch )
+            _backup_record (ok )
+            if ok :
+                ch .entered_backup_at =time .time ()
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch.slug}] GITV 不可用，已回退歌华备用线路',min_interval=15.0 )
+                return True
+        except JceClientDisconnected :
+            ch .mode ='gitv'
+            return False
+        except Exception :
+            pass
+        ch .mode ='gitv'
+    if not _jce_15006_active ():
+        try :
+            if jce_refresh (ch ,is_foreground =is_foreground ):
+                ch .mode ='jce'
+                ch .entered_backup_at =time .time ()
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch.slug}] GITV 不可用，已回退 JCE 线路',min_interval=15.0 )
+                return True
+        except JceClientDisconnected :
+            ch .mode ='gitv'
+            return False
+        except Exception :
+            pass
+        ch .mode ='gitv'
+    try :
+        ch .mode ='bk'
+        if bk_refresh (ch ):
+            ch .entered_backup_at =time .time ()
+            ch .last_error =''
+            ch .last_ok =time .time ()
+            log (f'[{ch.slug}] GITV 不可用，已回退 BK 线路',min_interval=15.0 )
+            return True
+    except JceClientDisconnected :
+        ch .mode ='gitv'
+        return False
+    except Exception :
+        pass
+    ch .mode ='gitv'
+    if _tslive_fallback (ch ):
+        return True
+    ch .last_error =('GITV: %s'%(gitv_error ,))[:120 ]
+    return False
 def refresh_once (ch ,is_foreground :bool =False ):
     # 动态选线：按各线路当前可用性与综合评分选择当前线路（不可用线路排后，可用线路择优）。
     if LINE_SELECT_ENABLED :
@@ -5685,16 +5859,22 @@ def refresh_once (ch ,is_foreground :bool =False ):
             except Exception as bk_error:
                 first_error = bk_error
                 try:
-                    if _has_gehua(ch):
-                        ch.mode = 'gehua'
-                        backup_ok = gehua_refresh(ch)
+                    if _has_gitv(ch):
+                        ch.mode = 'gitv'
+                        backup_ok = gitv_refresh(ch)
                         if backup_ok:
-                            log(f'[{ch.slug}] BK 暂不可用，已回退歌华备用线路', min_interval=15.0)
-                    else:
-                        backup_ok = jce_refresh(ch, is_foreground=is_foreground)
-                        if backup_ok:
-                            ch.mode = 'jce'
-                            log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
+                            log(f'[{ch.slug}] BK 暂不可用，已回退 GITV 备用线路', min_interval=15.0)
+                    if not backup_ok:
+                        if _has_gehua(ch):
+                            ch.mode = 'gehua'
+                            backup_ok = gehua_refresh(ch)
+                            if backup_ok:
+                                log(f'[{ch.slug}] BK 暂不可用，已回退歌华备用线路', min_interval=15.0)
+                        else:
+                            backup_ok = jce_refresh(ch, is_foreground=is_foreground)
+                            if backup_ok:
+                                ch.mode = 'jce'
+                                log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
                 except JceClientDisconnected:
                     return False
                 except Exception as alt_error:
@@ -5708,10 +5888,18 @@ def refresh_once (ch ,is_foreground :bool =False ):
             except Exception as gh_error:
                 first_error = gh_error
                 try:
-                    ch.mode = 'bk'
-                    backup_ok = bk_refresh(ch)
-                    if backup_ok:
-                        log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
+                    if _has_gitv(ch):
+                        ch.mode = 'gitv'
+                        backup_ok = gitv_refresh(ch)
+                        if backup_ok:
+                            log(f'[{ch.slug}] 歌华暂不可用，已回退 GITV 备用线路', min_interval=15.0)
+                    if not backup_ok:
+                        ch.mode = 'bk'
+                        backup_ok = bk_refresh(ch)
+                        if backup_ok:
+                            log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
+                except JceClientDisconnected:
+                    return False
                 except Exception as bk_error:
                     ch.last_error = ('Gehua: %s; BK: %s' % (gh_error, bk_error))[:120]
         if ch .mode == 'gehua' :
@@ -5739,6 +5927,56 @@ def refresh_once (ch ,is_foreground :bool =False ):
                     ch .backup_fail_count =0 
                     return True 
                 return False
+    elif ch.mode == 'gitv':
+        # GITV 备用线路（无 DRM 1080p 直链）日常刷新：驻留超时且主线路可回切时尝试回切；
+        # 刷新失败先回切主线路，再按 歌华 → JCE → BK → 时移直播 回退。
+        stay_sec = time.time() - getattr(ch, 'entered_backup_at', 0.0)
+        if stay_sec >= BACKUP_MAX_STAY_SEC and ch.slug not in FORCE_BK:
+            if _gehua_primary(ch):
+                if (not LINE_SELECT_ENABLED) or _line_state(ch, 'gehua') != 'usable':
+                    ch.entered_backup_at = time.time()
+                    try:
+                        if gehua_refresh(ch):
+                            ch.mode = 'gehua'
+                            ch.entered_backup_at = 0.0
+                            ch.backup_fail_count = 0
+                            ch.last_error = ''
+                            ch.last_ok = time.time()
+                            log(f'[{ch.slug}] 已切回歌华主线路', min_interval=15.0)
+                            return True
+                    except JceClientDisconnected:
+                        return False
+                    except Exception:
+                        ch.gehua_fail_streak = int(getattr(ch, 'gehua_fail_streak', 0) or 0) + 1
+                        ch.gehua_retry_at = time.time() + _gehua_backoff_delay(ch.gehua_fail_streak)
+            else:
+                ch.entered_backup_at = time.time()
+                if _try_recover_primary(ch, is_foreground=is_foreground):
+                    ch.entered_backup_at = 0.0
+                    ch.backup_fail_count = 0
+                    ch.last_error = ''
+                    ch.last_ok = time.time()
+                    return True
+        gitv_err = None
+        try:
+            ok = gitv_refresh(ch)
+        except JceClientDisconnected:
+            return False
+        except Exception as exc:
+            gitv_err = exc
+            ch.last_error = ('GITV: %s: %s' % (type(exc).__name__, str(exc)))[:120]
+            ok = False
+        if ok:
+            ch.backup_fail_count = 0
+            ch.last_error = ''
+            ch.last_ok = time.time()
+            return True
+        ch.backup_fail_count = int(getattr(ch, 'backup_fail_count', 0) or 0) + 1
+        log(f'[{ch.slug}] GITV 备用线路刷新失败 ({ch.backup_fail_count}): {ch.last_error}', min_interval=15.0)
+        if _fallback_from_gitv(ch, gitv_err or ch.last_error, is_foreground):
+            ch.backup_fail_count = 0
+            return True
+        return False
     elif ch.mode == 'tslive':
         # 时移直播备用线路日常刷新：滑动窗口由 tslive_refresh 持续追加，SWR 由播放列表缓存承担。
         # 驻留超时且主线路/JCE 可回切时主动回切（与 bk/gehua 备线一致）；连续失败尝试切其他线路。
@@ -5901,7 +6139,7 @@ def refresh_loop (ch ):
         # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
         # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
         # 歌华/BK 备用线路同样在无人观看时暂停，避免空闲频道持续刷 403 抢占全局流控与换台速度。
-        if ch.mode in ('jce', 'gehua', 'bk', 'web', 'tslive'):
+        if ch.mode in ('jce', 'gehua', 'bk', 'web', 'tslive', 'gitv'):
             idle_gap =time .time ()-ch .last_access 
             if idle_gap >12.0 :
                 time .sleep (0.5 )
@@ -5917,10 +6155,10 @@ def refresh_loop (ch ):
         fails =0 if ok else fails +1 
         # 备线熔断时保持短轮询，避免 30s 退避拖慢驻留超时回切 JCE；
         # 主线路正常时仍按原退避策略，避免无谓重试。时移直播失败也按 5s 重试，保持滚动窗口连续。
-        if fails >=3 and ch.mode != 'tslive' and not (ch .mode in ('bk','gehua')and backup_down ()):
+        if fails >=3 and ch.mode != 'tslive' and ch.mode != 'gitv' and not (ch .mode in ('bk','gehua')and backup_down ()):
             time .sleep (30 )
         else :
-            time .sleep (2.0 if ch .mode == 'web' else REFRESH_INTERVAL )
+            time .sleep (2.0 if ch .mode in ('web', 'gitv') else REFRESH_INTERVAL )
     # 本次观看会话结束：若当前停留在备用线路，重置回该频道的默认主线路，
     # 下次重新进入该频道时仍优先尝试主线路。
     _reset_to_default(ch)
@@ -5940,7 +6178,7 @@ def ensure_channel (ch ):
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
             idle_age =now -ch .last_ok 
-            cache_stale =idle_age >IDLE_TIMEOUT or (not ch.segments and (not ch .bk_playlist )and (not ch .gehua_playlist )and (not ch .web_playlist )and (not ch .ts_segments ))
+            cache_stale =idle_age >IDLE_TIMEOUT or (not ch.segments and (not ch .bk_playlist )and (not ch .gehua_playlist )and (not ch .web_playlist )and (not ch .gitv_playlist )and (not ch .ts_segments ))
             # 空闲重播秒开：停看超过 IDLE_TIMEOUT 但仍在 REPLAY_REUSE_MAX_AGE 内、
             # 且留有旧 JCE 分片缓冲与已下发播放列表时，不清空、不阻塞等 JCE 重新签名，
             # 让播放器先用旧列表起播；后台线程随后拉新时移窗口并平滑追加新片。
@@ -5952,6 +6190,7 @@ def ensure_channel (ch ):
             )
             jce_stale =(not replay_reuse )and ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
             web_stale =(not replay_reuse )and ch .mode == 'web' and bool (ch .web_playlist )and (now - ch .last_ok )> 3.0
+            gitv_stale =(not replay_reuse )and ch .mode == 'gitv' and bool (ch .gitv_playlist )and (now - ch .last_ok )> 3.0
             ts_stale =(not replay_reuse )and ch .mode == 'tslive' and bool (ch .ts_segments )and (now - ch .last_ok )> 3.0
             if cache_stale and not replay_reuse :
                 ch .segments .clear ()
@@ -5961,6 +6200,7 @@ def ensure_channel (ch ):
                 ch .bk_playlist =''
                 ch .gehua_playlist =''
                 ch .web_playlist =''
+                ch .gitv_playlist =''
                 ch .ts_segments .clear ()
                 ch .ts_newest_pdt =0.0
                 ch .ts_oldest_pdt =0.0
@@ -5973,7 +6213,7 @@ def ensure_channel (ch ):
                 need_fetch =True 
             else :
                 need_fetch =False 
-            if need_fetch or thread_dead or jce_stale or web_stale or ts_stale :
+            if need_fetch or thread_dead or jce_stale or web_stale or gitv_stale or ts_stale :
                 ch ._starting =True 
             else :
                 return 
@@ -5989,11 +6229,14 @@ def ensure_channel (ch ):
         elif web_stale :
             # 网页版线路窗口短（3~5 片），空闲恢复或列表稍旧时同步换新窗口，避免播放器拿到过期列表跳片。
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =4.0 )
+        elif gitv_stale :
+            # GITV 备用线路窗口约 30s（10s 分片），稍旧时同步追一次窗口，拿不到先沿用旧列表。
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =4.0 )
         elif ts_stale :
             # 时移直播滑动窗口：稍旧时同步追一次窗口（最多等 4 秒），拿不到先沿用旧列表。
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =4.0 )
         with ch .lock :
-            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist or ch .web_playlist or ch .ts_segments )
+            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist or ch .web_playlist or ch .gitv_playlist or ch .ts_segments )
         if thread_dead and has_data :
             ch .thread =threading .Thread (target =refresh_loop ,args =(ch ,),daemon =True )
             ch .thread .start ()
@@ -6023,6 +6266,13 @@ def build_playlist (ch ,holdback :bool =True ):
                 ch.last_built_source = 'web'
                 ch .last_built_time =time .time ()
             return res 
+        if ch.mode == 'gitv' and ch.gitv_playlist:
+            res =ch .gitv_playlist
+            if res :
+                ch .last_built_playlist =res
+                ch.last_built_source = 'gitv'
+                ch .last_built_time =time .time ()
+            return res
         if ch.mode == 'bk' and ch.bk_playlist:
             res =ch .bk_playlist 
             if res :
@@ -6290,6 +6540,7 @@ class Handler (BaseHTTPRequestHandler ):
             "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
             "gehua":(_gehuaws .status ()if _gehuaws else {"provider":"gehua","channels":0}),
             "web":(_yspweb .status ()if _yspweb else {"provider":"yspweb","channels":0}),
+            "gitv":(_gitv .status ()if (_gitv and GITV_ENABLED )else {"provider":"gitv","channels":0}),
             "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
             "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
             "device_guard":(resolver .high_bitrate_guard_status ()if resolver else {}),
@@ -6298,7 +6549,7 @@ class Handler (BaseHTTPRequestHandler ):
             "line_select":line_select_status (),
             "lines":_line_health_snapshot (),
             "official_epg":_official_epg_status (),
-            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
+            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts","/gitv_s/<id>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -6747,6 +6998,22 @@ class Handler (BaseHTTPRequestHandler ):
             st ,ctype ,data ,extra =res 
             self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
             return 
+        m_gv_s =re .match (r'^/gitv_s/([0-9a-f]{16})\.ts$',path )
+        if m_gv_s :
+            if not _gitv :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            try :
+                res =_gitv .segment (m_gv_s .group (1 ),self .headers .get ('Range'))
+            except Exception as e :
+                self ._send (502 ,f'GITV 备用线路分片暂不可用: {e }\n',head_only =head_only )
+                return 
+            if not res :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            st ,ctype ,data ,extra =res 
+            self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
+            return 
         m_hsj =re .match (r'^/(hsj_[0-9a-f]+)\.m3u8$',path )
         if m_hsj :
             if not _hsj or not _hsj .enabled ():
@@ -6950,7 +7217,7 @@ class Handler (BaseHTTPRequestHandler ):
                 swr_age =12.0 
             if swr_age <5.0 :
                 swr_age =5.0 
-            if cached_source == 'web':
+            if cached_source == 'web' or cached_source == 'gitv':
                 swr_age =min (swr_age ,3.0 )
             elif cached_source == 'tslive':
                 # 时移直播低频刷新（约 5s 一次）：旧列表先返回，后台异步追新窗口
@@ -7190,7 +7457,9 @@ def main ():
         log (f'超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K {len (_zgst4k .channel_list ())} 路 + 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, ?group=超高清 可单独订阅)')
     if _yspweb :
         _wb_names ='全部有网页版源的卫视'if WS_WEB_PRIMARY_ALL else (', '.join (sorted (WS_WEB_PRIMARY_SLUGS ))or '无')
-        log (f'卫视央视频网页版线路: 已启用 (覆盖 {len (_yspweb .CHANNELS )} 路卫视, 主线路={_wb_names}; 失败依次回退 歌华 → JCE → BK)')
+        log (f'卫视央视频网页版线路: 已启用 (覆盖 {len (_yspweb .CHANNELS )} 路卫视, 主线路={_wb_names}; 失败依次回退 GITV → 歌华 → JCE → BK)')
+    if _gitv and GITV_ENABLED :
+        log (f'卫视备用线路: GITV 已启用 (覆盖 {len (_gitv .CHANNELS )} 路卫视/教育台, 1080p 无 DRM 直链; 主线路失败时优先于歌华/JCE/BK 回退)')
     if _gehuaws :
         log (f'卫视备用线路: 歌华已启用 (覆盖 {len (_gehuaws .CHANNELS )} 路卫视, 线路优先级 网页版主线路 → 歌华 → JCE → BK; JCE 限流/失败自动切歌华)')
         if WS_GEHUA_PRIMARY_ALL :
